@@ -131,7 +131,12 @@ export const api = {
       body: body ? JSON.stringify(body) : undefined,
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || 'Request failed');
+    if (!res.ok) {
+      // Keep the server's error code so callers can react to it (e.g. the live waiting room).
+      const err = new Error(data.error || 'Request failed') as Error & { code?: string };
+      err.code = data.code;
+      throw err;
+    }
     return data;
   },
 

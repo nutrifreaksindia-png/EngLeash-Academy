@@ -26,6 +26,7 @@ import { api } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { lockAppPortrait } from '../utils/appScreenOrientation';
 import { LiveVideoGrid, VideoTile } from '../components/live/LiveVideoGrid';
+import { WaitingPerson, WaitingRoomPanel } from '../components/live/WaitingRoomPanel';
 import { enterMeetingPip, setMeetingPipAuto, subscribeMeetingPipMode } from '../native/liveMeetingPip';
 import { connectLiveKitRoom, LiveKitClient } from '../live/connectLiveKitRoom';
 
@@ -55,6 +56,8 @@ type RoomState = {
   promotedUserIds: number[];
   handRaisedUserIds: number[];
   hostUserIds?: number[];
+  /** Filled for the trainer or admin only. */
+  waitingRoom?: WaitingPerson[];
   recordingActive?: boolean;
   recordingConfigured?: boolean;
   /** Admin / batch trainers only — last recording error for this session */
@@ -120,6 +123,9 @@ function LiveClassroomScreenContent({ route, navigation }: any) {
   const [loading, setLoading] = useState(true);
   const [sessionMeta, setSessionMeta] = useState<SessionMeta | null>(null);
   const [payload, setPayload] = useState<JoinPayload | null>(null);
+  /** Set while this person is waiting for the trainer to admit them. */
+  const [waiting, setWaiting] = useState<{ message: string; denied: boolean } | null>(null);
+  const [admitBusy, setAdmitBusy] = useState(false);
   const [joined, setJoined] = useState(false);
   const [rtcAvailable, setRtcAvailable] = useState(true);
   const [remoteUids, setRemoteUids] = useState<number[]>([]);
@@ -222,6 +228,7 @@ function LiveClassroomScreenContent({ route, navigation }: any) {
       const data = (await api.post(`/live/sessions/${liveSessionId}/join`)) as JoinPayload;
       setLiveStage('preview');
       joinDispatchedRef.current = false;
+      setWaiting(null);
       setPayload(data);
       if (data.canEndSession && data.recordingConfigured === false) {
         showFlash('Recording unavailable: server missing LiveKit egress or storage configuration.');
@@ -234,11 +241,62 @@ function LiveClassroomScreenContent({ route, navigation }: any) {
         );
       }
     } catch (e: any) {
-      Alert.alert('Join failed', e?.message || 'Could not join live class');
+      if (e?.code === 'WAITING_FOR_APPROVAL' || e?.code === 'ENTRY_DENIED') {
+        setWaiting({ message: e.message, denied: e.code === 'ENTRY_DENIED' });
+      } else {
+        Alert.alert('Join failed', e?.message || 'Could not join live class');
+      }
     } finally {
       setLoading(false);
     }
   }, [liveSessionId, sessionMeta?.status, showFlash]);
+
+  // While waiting, watch for the trainer's decision and continue as soon as it allows.
+  useEffect(() => {
+    if (!waiting || waiting.denied) return undefined;
+    let busy = false;
+    const id = setInterval(async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        const a = await api.get(`/live/sessions/${liveSessionId}/admission`);
+        if (a?.sessionStatus === 'ended' || a?.sessionStatus === 'cancelled') {
+          setWaiting(null);
+          Alert.alert('Session ended', 'This live class is no longer available.', [
+            { text: 'OK', onPress: () => navigation.goBack() },
+          ]);
+        } else if (a?.canEnter) {
+          await commitJoinLive();
+        } else if (a?.status === 'denied') {
+          setWaiting({ message: 'The trainer did not admit you to this class.', denied: true });
+        } else {
+          setWaiting({
+            message: a?.meetingActive
+              ? 'Waiting for the trainer to let you in.'
+              : 'The trainer has not started the class yet. You are in the waiting room.',
+            denied: false,
+          });
+        }
+      } catch (_) {
+        // keep waiting through a brief connection problem
+      } finally {
+        busy = false;
+      }
+    }, 3000);
+    return () => clearInterval(id);
+  }, [waiting, liveSessionId, commitJoinLive, navigation]);
+
+  const decideAdmission = async (userId: number | 'all', decision: 'admit' | 'deny') => {
+    setAdmitBusy(true);
+    try {
+      const result = await api.post(`/live/sessions/${liveSessionId}/admissions/${userId}`, { decision });
+      setRoomState((current) => (current ? { ...current, waitingRoom: result?.waitingRoom ?? [] } : current));
+    } catch (e: any) {
+      Alert.alert('Waiting room', e?.message || 'Could not update the waiting room');
+    } finally {
+      setAdmitBusy(false);
+    }
+  };
 
   const exitLiveToSessions = useCallback(async () => {
     try {
@@ -646,6 +704,29 @@ function LiveClassroomScreenContent({ route, navigation }: any) {
             <View style={styles.skeletonBar} />
             <View style={[styles.skeletonBar, styles.skeletonBarSm]} />
           </View>
+        </View>
+      </View>
+    );
+  }
+
+  if (!payload && waiting) {
+    return (
+      <View style={styles.pageRoot}>
+        <ScreenPageTitle title={sessionMeta?.title || 'Live classroom'} />
+        <View style={styles.centered} accessibilityLiveRegion="polite">
+          {waiting.denied ? null : <ActivityIndicator size="large" color={BRAND_RED} />}
+          <Text style={styles.loadingTitle}>{waiting.denied ? 'Not admitted' : 'Waiting room'}</Text>
+          <Text style={styles.loadingSub}>{waiting.message}</Text>
+          <TouchableOpacity
+            style={[styles.leaveBtn, { marginTop: 24, paddingHorizontal: 24 }]}
+            onPress={() => {
+              setWaiting(null);
+              navigation.goBack();
+            }}
+            accessibilityRole="button"
+          >
+            <Text style={styles.leaveBtnText}>{waiting.denied ? 'Back' : 'Stop waiting'}</Text>
+          </TouchableOpacity>
         </View>
       </View>
     );
@@ -1104,6 +1185,13 @@ function LiveClassroomScreenContent({ route, navigation }: any) {
           </View>
           <View style={styles.landscapeVideoWrap}>
             {videoMain}
+            {payload.canEndSession ? (
+              <WaitingRoomPanel
+                waiting={roomState?.waitingRoom}
+                busy={admitBusy}
+                onDecide={(userId, decision) => void decideAdmission(userId, decision)}
+              />
+            ) : null}
             {flashBanner ? (
               <View style={styles.flashBannerAbs} pointerEvents="none">
                 <Text style={styles.flashBannerText} numberOfLines={3}>
