@@ -8,6 +8,8 @@ services:
       - .env
     volumes:
       - academy-db:/app/data
+      # Uploaded pictures and videos; without this they are lost when the container is rebuilt.
+      - academy-uploads:/app/uploads
     # Host ports avoid clashes with other apps (e.g. node on :3001, other stacks on :8080).
     ports:
       - "127.0.0.1:13001:3001"
@@ -24,3 +26,4 @@ services:
 
 volumes:
   academy-db:
+  academy-uploads:
